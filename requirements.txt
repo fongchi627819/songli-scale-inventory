@@ -1,0 +1,4 @@
+streamlit>=1.40,<2
+pandas>=2.0,<4
+zxing-cpp>=2.2,<4
+psycopg[binary]>=3.2,<4
