@@ -9,40 +9,54 @@ import pandas as pd
 import streamlit as st
 import zxingcpp
 from PIL import Image
+from google_sheets_store import GoogleSheetsStore, SheetsStoreError
 
 BASE = Path(__file__).parent
 DB = BASE / "inventory.db"
 TAX = 0.05
 st.set_page_config(page_title="松利磅秤進銷存", page_icon="⚖️", layout="wide")
 try:
-    DATABASE_URL = os.getenv("DATABASE_URL") or st.secrets.get("DATABASE_URL", "")
+    SHEETS_API_URL = os.getenv("SHEETS_API_URL") or st.secrets.get("SHEETS_API_URL", "")
+    SHEETS_API_TOKEN = os.getenv("SHEETS_API_TOKEN") or st.secrets.get("SHEETS_API_TOKEN", "")
     CLOUD_MODE = bool(st.secrets.get("CLOUD_MODE", False))
 except Exception:
-    DATABASE_URL = os.getenv("DATABASE_URL", "")
+    SHEETS_API_URL = os.getenv("SHEETS_API_URL", "")
+    SHEETS_API_TOKEN = os.getenv("SHEETS_API_TOKEN", "")
     CLOUD_MODE = False
-REMOTE_DB = bool(DATABASE_URL)
-if REMOTE_DB:
-    import psycopg
-    from psycopg.rows import dict_row
-if CLOUD_MODE and not REMOTE_DB:
-    st.error("雲端共用資料庫尚未設定。請先在部署平台的 Secrets 加入 DATABASE_URL。")
+SHEETS_MODE = bool(SHEETS_API_URL and SHEETS_API_TOKEN)
+if CLOUD_MODE and not SHEETS_MODE:
+    st.error("Google 試算表尚未連線。請在部署平台 Secrets 設定 SHEETS_API_URL 與 SHEETS_API_TOKEN。")
     st.stop()
 
 
 class Database:
-    def __init__(self, raw):
+    def __init__(self, raw, sheet_store=None):
         self.raw = raw
+        self.sheet_store = sheet_store
+        self.dirty = False
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, traceback):
         self.raw.__exit__(exc_type, exc, traceback)
-        self.raw.close()
+        if self.sheet_store is not None:
+            if exc_type is None and self.dirty:
+                try:
+                    self.sheet_store.save()
+                except SheetsStoreError as error:
+                    try:
+                        self.sheet_store.refresh(force=True)
+                    except SheetsStoreError:
+                        pass
+                    st.error(str(error))
+                    st.stop()
+        else:
+            self.raw.close()
 
     def execute(self, sql, params=()):
-        if REMOTE_DB:
-            sql = sql.replace("?", "%s")
+        if self.sheet_store is not None and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
+            self.dirty = True
         return self.raw.execute(sql, params)
 
     def executescript(self, script):
@@ -52,8 +66,12 @@ class Database:
 
 
 def connect():
-    if REMOTE_DB:
-        return Database(psycopg.connect(DATABASE_URL, row_factory=dict_row))
+    if SHEETS_MODE:
+        store = st.session_state.get("_google_sheets_store")
+        if store is None:
+            store = GoogleSheetsStore(SHEETS_API_URL, SHEETS_API_TOKEN)
+            st.session_state["_google_sheets_store"] = store
+        return Database(store.db, store)
     db = sqlite3.connect(DB, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -62,41 +80,31 @@ def connect():
 
 def init_db():
     with connect() as db:
-        if REMOTE_DB:
-            schema = """
-            CREATE TABLE IF NOT EXISTS suppliers(id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, contact TEXT, phone TEXT, email TEXT, address TEXT, note TEXT);
-            CREATE TABLE IF NOT EXISTS products(id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model));
-            CREATE TABLE IF NOT EXISTS units(id BIGSERIAL PRIMARY KEY, product_id BIGINT NOT NULL REFERENCES products(id), sn TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id BIGINT REFERENCES suppliers(id), cost_net DOUBLE PRECISION, cost_tax DOUBLE PRECISION, cost_gross DOUBLE PRECISION, sale_date TEXT, customer TEXT, sale_net DOUBLE PRECISION, sale_tax DOUBLE PRECISION, sale_gross DOUBLE PRECISION);
-            CREATE TABLE IF NOT EXISTS movements(id BIGSERIAL PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, product_id BIGINT NOT NULL REFERENCES products(id), unit_id BIGINT REFERENCES units(id), supplier_id BIGINT REFERENCES suppliers(id), party TEXT, net DOUBLE PRECISION, tax DOUBLE PRECISION, gross DOUBLE PRECISION, note TEXT);
-            CREATE TABLE IF NOT EXISTS prices(id BIGSERIAL PRIMARY KEY, at TEXT NOT NULL, product_id BIGINT NOT NULL REFERENCES products(id), supplier_id BIGINT REFERENCES suppliers(id), unit_id BIGINT REFERENCES units(id), kind TEXT NOT NULL, net DOUBLE PRECISION NOT NULL, tax DOUBLE PRECISION NOT NULL, gross DOUBLE PRECISION NOT NULL);
-            """
-        else:
-            schema = """
+        schema = """
         CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, contact TEXT, phone TEXT, email TEXT, address TEXT, note TEXT);
         CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model));
         CREATE TABLE IF NOT EXISTS units(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), sn TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, sale_tax REAL, sale_gross REAL);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), unit_id INTEGER REFERENCES units(id), supplier_id INTEGER REFERENCES suppliers(id), party TEXT, net REAL, tax REAL, gross REAL, note TEXT);
         CREATE TABLE IF NOT EXISTS prices(id INTEGER PRIMARY KEY, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), supplier_id INTEGER REFERENCES suppliers(id), unit_id INTEGER REFERENCES units(id), kind TEXT NOT NULL, net REAL NOT NULL, tax REAL NOT NULL, gross REAL NOT NULL);
-            """
+        """
         db.executescript(schema)
+    if SHEETS_MODE:
+        with connect() as db:
+            db.sheet_store.refresh()
 
 
 def read(sql, args=()):
     with connect() as db:
         cursor = db.execute(sql, args)
-        columns = [item.name if REMOTE_DB else item[0] for item in cursor.description]
+        columns = [item[0] for item in cursor.description]
         return pd.DataFrame(cursor.fetchall(), columns=columns)
 
 
 def insert_id(db, sql, params=()):
-    if REMOTE_DB:
-        return db.execute(sql + " RETURNING id", params).fetchone()["id"]
     return db.execute(sql, params).lastrowid
 
 
 DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
-if REMOTE_DB:
-    DB_INTEGRITY_ERRORS = (psycopg.IntegrityError,)
 
 
 def options(df, label):
@@ -137,9 +145,13 @@ def add_barcode_scan(photo, value_key, hash_key, label, multiple=False):
         st.error(f"{label}讀取失敗，請重新拍攝或手動輸入。({exc})")
 
 
-init_db()
+try:
+    init_db()
+except SheetsStoreError as error:
+    st.error(f"Google 試算表連線失敗：{error}")
+    st.stop()
 st.title("⚖️ 松利磅秤進銷存")
-st.caption("共用雲端資料庫" if REMOTE_DB else "本機 SQLite 儲存｜資料保存在專案資料夾 inventory.db")
+st.caption("Google 試算表共用儲存" if SHEETS_MODE else "本機 SQLite 儲存｜資料保存在專案資料夾 inventory.db")
 st.sidebar.divider()
 dark_mode = st.sidebar.toggle("夜間模式", value=False, key="dark_mode")
 display_mode = st.sidebar.radio("資料顯示", ["一般", "進階"], horizontal=True, key="display_mode")

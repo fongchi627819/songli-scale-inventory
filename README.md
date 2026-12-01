@@ -1,62 +1,60 @@
-# 松利磅秤進銷存（本機版）
+# 松利磅秤進銷存
 
-繁體中文、免費、本機使用的進銷存第一版。使用 Python、Streamlit 和 SQLite，不需要雲端帳號或付費資料庫。
+繁體中文的進銷存網站，提供庫存、商品、廠商、進貨、出貨、價格歷史與 CSV 備份分頁。手機可拍攝型號與 S/N 條碼；掃描文字後仍可手動補齊欄位。單台設備只有「庫存中」和「已售出」狀態。
 
-## 快速開始
+## 本機執行
 
 1. 安裝 Python 3.10 以上版本（安裝時勾選 Add Python to PATH）。
-2. 在本資料夾空白處按住 Shift 並按滑鼠右鍵，選「在這裡開啟命令視窗／終端機」。
-3. 第一次安裝套件：
+2. 在本資料夾開啟 CMD，第一次安裝套件：
 
    ```cmd
    python -m pip install -r requirements.txt
    ```
 
-4. 啟動網站：
+3. 執行 `run.cmd`，再用瀏覽器開啟 http://localhost:8501 。
+4. 關閉網站時回到 CMD 按 Ctrl+C。
 
-   ```cmd
-   run.cmd
+本機資料存於 `inventory.db`。這個檔案只供本機使用，不要上傳到 GitHub。
+
+## 雲端共用：Google 試算表 + Streamlit
+
+雲端版由網站透過 Apps Script 讀寫 Google 試算表；員工從私人 Streamlit 網址操作，不需直接編輯原始試算表。網站把 SQLite 暫存快照在每次送出時寫回試算表，並以版本號偵測同時修改，避免較舊資料覆蓋新資料。若同時送出造成衝突，網站會重新載入最新資料並提示重試。
+
+### 1. 建立並設定 Google 試算表
+
+1. 用你的 Google 帳號建立一份空白試算表。
+2. 在試算表選「擴充功能 → Apps Script」。刪除預設內容，貼上本專案的 `GoogleAppsScript.gs`，儲存。
+3. 在 Apps Script 上方選 `setupInventorySheets`，按「執行」。第一次執行時，依 Google 畫面授權此腳本存取這份試算表。執行記錄會顯示 API Token；複製並保管好，不要貼到程式碼或 GitHub。
+4. 選「部署 → 新增部署 → 網頁應用程式」：
+   - 執行身分：我
+   - 具有存取權的使用者：任何人
+5. 部署後複製網頁應用程式網址（以 `/exec` 結尾）。如果 Google 要求確認授權或存取範圍，請由試算表擁有者親自檢查並授權。
+
+腳本只接受含正確 Token 的讀寫請求。不要把 API Token 分享給員工；不要公開試算表或 Apps Script 編輯權限。網站需使用 Streamlit 私人分享功能邀請員工。
+
+### 2. 部署 Streamlit
+
+1. 將本專案程式放在私人 GitHub repository；不要加入 `inventory.db`、Streamlit Secrets 或 API Token。
+2. 在 Streamlit Community Cloud 以私人 repository 部署 `app.py`。
+3. 在 Streamlit app 的 Settings → Secrets 設定：
+
+   ```toml
+   CLOUD_MODE = true
+   SHEETS_API_URL = "https://script.google.com/macros/s/你的部署代碼/exec"
+   SHEETS_API_TOKEN = "上一步複製的Token"
    ```
 
-5. 瀏覽器開啟 http://localhost:8501 。關閉網站時回到 CMD 按 Ctrl+C。
+4. 儲存 Secrets 後重新啟動 app。首頁應顯示「Google 試算表共用儲存」。
+5. 透過 Streamlit app 的 Share 設為私人並邀請員工 Email。員工登入同一個網址後會共用同一份庫存。
 
-## 雲端多人使用（GitHub + Streamlit Community Cloud）
+### 試算表分頁
 
-雲端網站必須連共用 PostgreSQL；不要把 `inventory.db` 當雲端資料庫。Streamlit Community Cloud 不保證本機檔案永久保存。此程式在沒有 `DATABASE_URL` 時使用本機 SQLite；雲端部署請在 Streamlit app 的 Secrets 加入：
+Apps Script 會建立「商品型號」、「廠商」、「單台庫存」、「進出貨紀錄」、「價格歷史」五個工作表。請以網站新增或修改資料；直接改動試算表資料可能會影響欄位關聯。試算表可保留在你的 Google 帳號中，員工只需網站存取權。
 
-```toml
-CLOUD_MODE = true
-DATABASE_URL = "postgresql://資料庫連線字串"
-```
+## 金額與成本顯示
 
-操作步驟：
+未稅金額以 5% 計稅；含稅進貨價 × 1.4 作為建議售價。側邊欄的「一般／進階」是顯示模式，不是角色權限；所有受邀員工都可能切換並查看進貨成本。若不希望員工查看成本，需先加入角色權限控制。
 
-1. 將專案程式放到**私人 GitHub repository**，不要上傳 `inventory.db` 或任何 `secrets.toml`。
-2. 建立 PostgreSQL 資料庫（例如 Supabase），複製資料庫連線字串。
-3. 在 Streamlit Community Cloud 從私人 repository 部署 `app.py`，並將上面的值放入 App settings → Secrets。網站啟動時會自動建立所需資料表。
-4. 將 Streamlit app 設為私人，透過 Share 邀請員工的 Email；員工以邀請的帳號登入後共用同一份庫存。
-5. 定期從「資料備份」下載 CSV。免費資料庫方案可能會休眠或不提供自動備份。
+## 備份
 
-**一般／進階是顯示模式，不是員工權限。** 若要限制只有管理者可以查看成本，需要另外設置角色登入；目前邀請進 app 的人都能切換顯示模式。
-
-## 操作順序
-
-1. 可先到「廠商管理」新增供應廠商（選填）。
-2. 到「商品管理」直接新增一台庫存商品：品名／分類、廠牌、型號、秤量／感量、S/N 和進貨價格。相機可分別掃描型號條碼與 S/N 條碼；掃到的文字會填入欄位，其他欄位可手動補齊。送出後立即出現在總覽庫存，並建立進貨與價格紀錄。
-3. 若一次進多台同型號設備，也可以到「進貨登錄」逐行輸入多個 S/N。
-4. 到「出貨登錄」選擇要售出的單台序號並輸入客戶、售價；狀態改為「已售出」。
-5. 到「總覽與庫存」搜尋型號或 S/N。側邊欄可切換「一般／進階」資料顯示：一般顯示銷售金額或建議售價，進階顯示進貨成本與進貨價格歷史。
-6. 到「資料備份」下載各類 CSV。也可以關閉網站後複製 `inventory.db`，備份整個資料庫。
-
-## 金額規則
-
-未稅輸入時，稅額為未稅價 × 5%，含稅價為未稅價 + 稅額。含稅輸入時，未稅價為含稅價 ÷ 1.05，稅額為含稅價 − 未稅價。推薦售價依照需求，先用最近進貨的含稅成本 × 1.4 得到推薦含稅價，再拆成未稅、5% 稅額和含稅總額。金額四捨五入到小數點後兩位。
-
-## 注意
-
-- 資料儲存在本資料夾的 `inventory.db`，請定期下載 CSV 或複製此檔備份。
-- 目前每台磅秤都須輸入唯一 S/N；同型號以台數統計。
-- 單台設備只有「庫存中」與「已售出」狀態。
-- 條碼格式依廠牌而異，系統會保留掃描到的條碼文字作為 S/N，不會猜測型號。若要用手機連線到電腦上的網站，兩台裝置須在同一個 Wi-Fi；手機瀏覽器可能需要網站使用 HTTPS 才能授權相機。電腦本機的 `localhost` 可直接測試相機功能。
-- 夜間模式可在側邊欄開關。一般／進階是畫面顯示切換，不是登入權限控制。
-- 這是單機原型，尚未加入登入、多電腦同步、權限或自動雲端備份。請先用少量資料熟悉流程並定期備份。
+在網站「資料備份」分頁下載 CSV。Google 試算表另有版本記錄；建議定期建立副本。不要將本機 `inventory.db` 上傳到 GitHub，`.gitignore` 也已排除它。
