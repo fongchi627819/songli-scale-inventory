@@ -16,7 +16,10 @@ class GoogleSheetsStore:
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
         self.token = token
-        self.db = sqlite3.connect(":memory:", timeout=30)
+        # Streamlit may rerun a session on a different script thread. This
+        # connection is cached in session_state, so allow that connection to
+        # be reused across those reruns.
+        self.db = sqlite3.connect(":memory:", timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.revision = None
