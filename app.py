@@ -1,14 +1,10 @@
 import sqlite3
-import hashlib
 import os
-from io import BytesIO
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-import zxingcpp
-from PIL import Image
 from google_sheets_store import GoogleSheetsStore, SheetsStoreError
 
 BASE = Path(__file__).parent
@@ -33,26 +29,37 @@ class Database:
     def __init__(self, raw, sheet_store=None):
         self.raw = raw
         self.sheet_store = sheet_store
+        self.lock = getattr(sheet_store, "lock", None)
         self.dirty = False
 
     def __enter__(self):
+        if self.lock is not None:
+            self.lock.acquire()
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        self.raw.__exit__(exc_type, exc, traceback)
-        if self.sheet_store is not None:
-            if exc_type is None and self.dirty:
-                try:
-                    self.sheet_store.save()
-                except SheetsStoreError as error:
+        try:
+            try:
+                self.raw.__exit__(exc_type, exc, traceback)
+            except sqlite3.ProgrammingError:
+                if exc_type is None:
+                    raise
+            if self.sheet_store is not None:
+                if exc_type is None and self.dirty:
                     try:
-                        self.sheet_store.refresh(force=True)
-                    except SheetsStoreError:
-                        pass
-                    st.error(str(error))
-                    st.stop()
-        else:
-            self.raw.close()
+                        self.sheet_store.save()
+                    except SheetsStoreError as error:
+                        try:
+                            self.sheet_store.refresh(force=True)
+                        except SheetsStoreError:
+                            pass
+                        st.error(str(error))
+                        st.stop()
+            else:
+                self.raw.close()
+        finally:
+            if self.lock is not None:
+                self.lock.release()
 
     def execute(self, sql, params=()):
         if self.sheet_store is not None and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
@@ -68,7 +75,7 @@ class Database:
 def connect():
     if SHEETS_MODE:
         store = st.session_state.get("_google_sheets_store")
-        if store is None:
+        if store is None or getattr(store, "connection_version", 0) < GoogleSheetsStore.CONNECTION_VERSION:
             store = GoogleSheetsStore(SHEETS_API_URL, SHEETS_API_TOKEN)
             st.session_state["_google_sheets_store"] = store
         return Database(store.db, store)
@@ -120,31 +127,6 @@ def money(net, tax_mode):
     return net, tax, gross
 
 
-def add_barcode_scan(photo, value_key, hash_key, label, multiple=False):
-    if not photo:
-        return
-    photo_bytes = photo.getvalue()
-    photo_hash = hashlib.sha256(photo_bytes).hexdigest()
-    if st.session_state.get(hash_key) == photo_hash:
-        return
-    st.session_state[hash_key] = photo_hash
-    try:
-        codes = [code.text.strip() for code in zxingcpp.read_barcodes(Image.open(BytesIO(photo_bytes))) if code.text.strip()]
-        if not codes:
-            st.warning(f"{label}沒有讀到條碼，請讓條碼完整入鏡、保持清晰後重新拍攝，或手動輸入。")
-            return
-        if multiple:
-            existing = [line.strip() for line in st.session_state.get(value_key, "").splitlines() if line.strip()]
-            st.session_state[value_key] = "\n".join(dict.fromkeys(existing + codes))
-        else:
-            st.session_state[value_key] = codes[0]
-            if len(codes) > 1:
-                st.info(f"照片中讀到多個條碼，已先填入第一個；其餘內容：{'、'.join(codes[1:])}")
-        st.success(f"{label}已讀取：" + "、".join(codes))
-    except Exception as exc:
-        st.error(f"{label}讀取失敗，請重新拍攝或手動輸入。({exc})")
-
-
 try:
     init_db()
 except SheetsStoreError as error:
@@ -174,31 +156,33 @@ products = read("SELECT * FROM products ORDER BY name,model")
 suppliers = read("SELECT * FROM suppliers ORDER BY name")
 
 if page == "總覽與庫存":
-    stock = read("SELECT p.id,p.name,p.brand,p.model,p.spec,COUNT(u.id) FILTER (WHERE u.status='庫存中') stock,COUNT(u.id) FILTER (WHERE u.status='已售出') sold FROM products p LEFT JOIN units u ON u.product_id=p.id GROUP BY p.id ORDER BY p.name")
-    units = read("SELECT u.sn,p.name,p.brand,p.model,p.spec,u.status,u.purchase_date,s.name supplier,u.cost_gross,u.sale_gross,CASE WHEN u.sale_gross IS NOT NULL THEN u.sale_gross ELSE ROUND(CAST(u.cost_gross*1.4 AS NUMERIC),2) END sales_amount,u.sale_date,u.customer FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id ORDER BY u.id DESC")
-    a,b,c=st.columns(3); a.metric("商品型號",len(products)); b.metric("庫存台數",int(stock.stock.sum()) if len(stock) else 0); c.metric("已售出台數",int(stock.sold.sum()) if len(stock) else 0)
+    stock = read("SELECT p.id,p.name,p.brand,p.model,p.spec,COUNT(u.id) stock FROM products p JOIN units u ON u.product_id=p.id AND u.status='庫存中' GROUP BY p.id,p.name,p.brand,p.model,p.spec ORDER BY p.name,p.model")
+    units = read("SELECT u.sn,p.name,p.brand,p.model,p.spec,u.status,u.purchase_date,s.name supplier,u.cost_gross,u.sale_gross,ROUND(CAST(u.cost_gross*1.4 AS NUMERIC),2) sales_amount FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id WHERE u.status='庫存中' ORDER BY u.purchase_date DESC,u.id DESC")
+    sold_units = read("SELECT u.sn,p.name,p.brand,p.model,p.spec,u.status,u.purchase_date,s.name supplier,u.cost_gross,u.sale_gross,u.sale_date,u.customer FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id WHERE u.status='已售出' ORDER BY u.sale_date DESC,u.id DESC")
+    a,b,c=st.columns(3); a.metric("商品型號",len(products)); b.metric("庫存台數",int(stock.stock.sum()) if len(stock) else 0); c.metric("已售出台數",len(sold_units))
     query=st.text_input("搜尋商品／型號／廠牌／S/N", key="search")
     if query:
         mask=units.astype(str).apply(lambda col: col.str.contains(query,case=False,na=False)).any(axis=1); units=units[mask]
+        sold_mask=sold_units.astype(str).apply(lambda col: col.str.contains(query,case=False,na=False)).any(axis=1); sold_units=sold_units[sold_mask]
     st.subheader("商品庫存")
-    st.dataframe(stock.rename(columns={"name":"品名","brand":"廠牌","model":"型號","spec":"規格","stock":"庫存中","sold":"已售出"}),use_container_width=True,hide_index=True)
-    st.subheader("單台設備（僅庫存中／已售出）")
+    st.caption("只列出目前有庫存的商品型號。已售出設備不會出現在這份商品庫存清單。")
+    st.dataframe(stock.rename(columns={"name":"品名","brand":"廠牌","model":"型號","spec":"規格","stock":"庫存台數"}),use_container_width=True,hide_index=True)
+    st.subheader("庫存中設備（依進貨日期由新到舊）")
     if advanced:
         units = units.drop(columns=["sale_gross", "sales_amount"]).rename(columns={"cost_gross":"含稅進貨成本"})
     else:
         units = units.drop(columns=["cost_gross", "sale_gross"]).rename(columns={"sales_amount":"銷售金額／建議售價（含稅）"})
     st.dataframe(units.rename(columns={"sn":"S/N","name":"品名／分類","brand":"廠牌","model":"型號","spec":"秤量／感量","status":"狀態","purchase_date":"進貨日期","supplier":"廠商","sale_date":"出貨日期","customer":"客戶"}),use_container_width=True,hide_index=True)
+    st.subheader("已售出設備（依出貨日期由新到舊）")
+    if advanced:
+        sold_units = sold_units.drop(columns=["sale_gross"]).rename(columns={"cost_gross":"含稅進貨成本"})
+    else:
+        sold_units = sold_units.drop(columns=["cost_gross"]).rename(columns={"sale_gross":"銷售金額"})
+    st.dataframe(sold_units.rename(columns={"sn":"S/N","name":"品名／分類","brand":"廠牌","model":"型號","spec":"秤量／感量","status":"狀態","purchase_date":"進貨日期","supplier":"廠商","sale_date":"出貨日期","customer":"客戶"}),use_container_width=True,hide_index=True)
 
 elif page == "商品管理":
     st.subheader("新增庫存商品（一筆代表一台設備）")
     st.caption("填入設備資料、S/N 與進貨價格後，這台設備會立即出現在總覽庫存。相同廠牌與型號會歸在同一商品下。")
-    c1,c2=st.columns(2)
-    with c1:
-        model_photo=st.camera_input("掃描型號條碼（選填）",key="new_stock_model_photo")
-        add_barcode_scan(model_photo,"new_stock_model","new_stock_model_photo_hash","型號")
-    with c2:
-        serial_photo=st.camera_input("掃描 S/N 條碼（選填）",key="new_stock_serial_photo")
-        add_barcode_scan(serial_photo,"new_stock_sn","new_stock_serial_photo_hash","S/N")
     with st.form("stock_item"):
         name=st.text_input("品名／分類 *",placeholder="例如：計重秤",key="new_stock_name")
         brand=st.text_input("廠牌",placeholder="例如：A&D",key="new_stock_brand")
@@ -263,26 +247,9 @@ elif page == "進貨登錄":
     if not len(products) or not len(suppliers): st.info("請先建立商品型號與廠商")
     else:
         po=options(products,lambda r: f"{r.name}｜{r.brand or ''} {r.model or ''}"); so=options(suppliers,lambda r:r.name)
-        st.markdown("#### 📷 掃描設備條碼")
-        st.caption("用手機或電腦相機拍下設備條碼；讀到的內容會加入 S/N 欄位。若條碼含有型號等資訊，請依實際內容自行選擇或補填商品資料。")
-        scan_photo=st.camera_input("拍攝 S/N 條碼",key="purchase_barcode_photo")
-        if scan_photo:
-            photo_bytes=scan_photo.getvalue()
-            photo_hash=hashlib.sha256(photo_bytes).hexdigest()
-            if st.session_state.get("last_purchase_scan_hash") != photo_hash:
-                st.session_state["last_purchase_scan_hash"]=photo_hash
-                try:
-                    decoded=[code.text.strip() for code in zxingcpp.read_barcodes(Image.open(BytesIO(photo_bytes))) if code.text.strip()]
-                    if decoded:
-                        existing=[line.strip() for line in st.session_state.get("purchase_sns","").splitlines() if line.strip()]
-                        st.session_state["purchase_sns"]="\n".join(dict.fromkeys(existing+decoded))
-                        st.success("已讀取條碼："+"、".join(decoded))
-                    else:
-                        st.warning("這張照片沒有讀到條碼。請讓條碼完整入鏡、保持清晰，再重新拍攝；也可以直接手動輸入 S/N。")
-                except Exception as exc:
-                    st.error(f"條碼讀取失敗，請重新拍攝或手動輸入 S/N。({exc})")
         with st.form("purchase"):
-            pid=st.selectbox("商品",list(po),key="buy_p"); sid=st.selectbox("廠商",list(so),key="buy_s"); at=st.date_input("進貨日期",date.today()); sns=st.text_area("S/N 序號（每行一台）",placeholder="SN001\nSN002",key="purchase_sns"); price=st.number_input("單台進貨價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
+            pid=st.selectbox("商品",list(po),key="buy_p"); sid=st.selectbox("廠商",list(so),key="buy_s"); at=st.date_input("進貨日期",date.today()); sns=st.text_area("S/N 序號（每行一台）",placeholder="SN001
+SN002",key="purchase_sns"); price=st.number_input("單台進貨價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
             net,tax,gross=money(price,mode); st.caption(f"單台未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
             if st.form_submit_button("確認進貨"):
                 snlist=list(dict.fromkeys(x.strip() for x in sns.splitlines() if x.strip()))
@@ -305,7 +272,7 @@ elif page == "出貨登錄":
         choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜S/N {r.sn}")
         with st.form("sale"):
             chosen=st.selectbox("選擇設備",list(choices)); customer=st.text_input("客戶名稱"); at=st.date_input("出貨日期",date.today()); price=st.number_input("單台售價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
-            net,tax,gross=money(price,mode); st.caption(f"未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
+            net,tax,gross=money(price,mode); st.caption(f"單台未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
             if st.form_submit_button("確認出貨"):
                 if not customer.strip(): st.error("請填寫客戶名稱")
                 else:
