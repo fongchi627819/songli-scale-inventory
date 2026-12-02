@@ -1,6 +1,7 @@
 """Google Sheets persistence bridge backed by a session-local SQLite cache."""
 
 import sqlite3
+import threading
 
 import requests
 
@@ -13,12 +14,15 @@ class SheetsStoreError(RuntimeError):
 
 
 class GoogleSheetsStore:
+    # Bump this if SQLite connection setup changes so old Streamlit sessions
+    # discard a cached connection created by an earlier version.
+    CONNECTION_VERSION = 3
+
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
         self.token = token
-        # Streamlit may rerun a session on a different script thread. This
-        # connection is cached in session_state, so allow that connection to
-        # be reused across those reruns.
+        self.connection_version = self.CONNECTION_VERSION
+        self.lock = threading.RLock()
         self.db = sqlite3.connect(":memory:", timeout=30, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
