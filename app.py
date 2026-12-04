@@ -89,15 +89,43 @@ def init_db():
     with connect() as db:
         schema = """
         CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, contact TEXT, phone TEXT, email TEXT, address TEXT, note TEXT);
-        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model));
+        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model,spec));
         CREATE TABLE IF NOT EXISTS units(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), sn TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, sale_tax REAL, sale_gross REAL);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), unit_id INTEGER REFERENCES units(id), supplier_id INTEGER REFERENCES suppliers(id), party TEXT, net REAL, tax REAL, gross REAL, note TEXT);
         CREATE TABLE IF NOT EXISTS prices(id INTEGER PRIMARY KEY, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), supplier_id INTEGER REFERENCES suppliers(id), unit_id INTEGER REFERENCES units(id), kind TEXT NOT NULL, net REAL NOT NULL, tax REAL NOT NULL, gross REAL NOT NULL);
         """
         db.executescript(schema)
+        migrate_product_spec_uniqueness(db)
     if SHEETS_MODE:
         with connect() as db:
             db.sheet_store.refresh()
+
+
+def migrate_product_spec_uniqueness(db):
+    """Replace the old brand/model key with a brand/model/spec key."""
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='products'"
+    ).fetchone()
+    create_sql = (row[0] or "") if row else ""
+    if "UNIQUE(brand,model)" not in create_sql.replace(" ", ""):
+        return
+
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with db.raw:
+            db.execute(
+                "CREATE TABLE products_new("
+                "id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, "
+                "spec TEXT, note TEXT, UNIQUE(brand,model,spec))"
+            )
+            db.execute(
+                "INSERT INTO products_new(id,name,brand,model,spec,note) "
+                "SELECT id,name,brand,model,spec,note FROM products"
+            )
+            db.execute("DROP TABLE products")
+            db.execute("ALTER TABLE products_new RENAME TO products")
+    finally:
+        db.execute("PRAGMA foreign_keys=ON")
 
 
 def read(sql, args=()):
@@ -159,7 +187,7 @@ if page == "總覽與庫存":
     stock = read("SELECT p.id,p.name,p.brand,p.model,p.spec,COUNT(u.id) stock FROM products p JOIN units u ON u.product_id=p.id AND u.status='庫存中' GROUP BY p.id,p.name,p.brand,p.model,p.spec ORDER BY p.name,p.model")
     units = read("SELECT u.sn,p.name,p.brand,p.model,p.spec,u.status,u.purchase_date,s.name supplier,u.cost_gross,u.sale_gross,ROUND(CAST(u.cost_gross*1.4 AS NUMERIC),2) sales_amount FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id WHERE u.status='庫存中' ORDER BY u.purchase_date DESC,u.id DESC")
     sold_units = read("SELECT u.sn,p.name,p.brand,p.model,p.spec,u.status,u.purchase_date,s.name supplier,u.cost_gross,u.sale_gross,u.sale_date,u.customer FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id WHERE u.status='已售出' ORDER BY u.sale_date DESC,u.id DESC")
-    a,b,c=st.columns(3); a.metric("商品型號",len(products)); b.metric("庫存台數",int(stock.stock.sum()) if len(stock) else 0); c.metric("已售出台數",len(sold_units))
+    a,b,c=st.columns(3); a.metric("商品規格",len(products)); b.metric("庫存台數",int(stock.stock.sum()) if len(stock) else 0); c.metric("已售出台數",len(sold_units))
     query=st.text_input("搜尋商品／型號／廠牌／S/N", key="search")
     if query:
         mask=units.astype(str).apply(lambda col: col.str.contains(query,case=False,na=False)).any(axis=1); units=units[mask]
@@ -182,7 +210,7 @@ if page == "總覽與庫存":
 
 elif page == "商品管理":
     st.subheader("新增庫存商品（一筆代表一台設備）")
-    st.caption("填入設備資料、S/N 與進貨價格後，這台設備會立即出現在總覽庫存。相同廠牌與型號會歸在同一商品下。")
+    st.caption("填入設備資料、S/N 與進貨價格後，這台設備會立即出現在總覽庫存。同一廠牌與型號可建立多種規格。")
     with st.form("stock_item"):
         name=st.text_input("品名／分類 *",placeholder="例如：計重秤",key="new_stock_name")
         brand=st.text_input("廠牌",placeholder="例如：A&D",key="new_stock_brand")
@@ -204,7 +232,7 @@ elif page == "商品管理":
                 try:
                     supplier_id=None if supplier_name=="未指定" else int(suppliers.loc[suppliers.name==supplier_name,"id"].iloc[0])
                     with connect() as db:
-                        found=db.execute("SELECT id FROM products WHERE COALESCE(brand,'')=? AND COALESCE(model,'')=?",(brand.strip(),model.strip())).fetchone()
+                        found=db.execute("SELECT id FROM products WHERE COALESCE(brand,'')=? AND COALESCE(model,'')=? AND COALESCE(spec,'')=?",(brand.strip(),model.strip(),spec.strip())).fetchone()
                         if found:
                             product_id=int(found["id"])
                             db.execute("UPDATE products SET name=?,brand=?,model=?,spec=?,note=? WHERE id=?",(name.strip(),brand.strip(),model.strip(),spec.strip(),note,product_id))
