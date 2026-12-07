@@ -1,7 +1,7 @@
 const INVENTORY_TABLES = {
   suppliers: {
     sheet: '廠商',
-    headers: ['編號', '廠商名稱', '聯絡人', '電話', 'Email', '地址', '備註'],
+    headers: ['編號', '廠商名稱', '聯絡人', '電話', 'Email', '地址', '備註', '統一編號'],
   },
   products: {
     sheet: '商品型號',
@@ -31,6 +31,9 @@ function setupInventorySheets() {
     if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, definition.headers.length).setValues([definition.headers]);
       sheet.setFrozenRows(1);
+    } else if (sheet.getLastColumn() < definition.headers.length) {
+      const missing = definition.headers.slice(sheet.getLastColumn());
+      sheet.getRange(1, sheet.getLastColumn() + 1, 1, missing.length).setValues([missing]);
     }
   });
 
@@ -87,6 +90,9 @@ function ensureSheetsExist() {
     if (sheet.getLastRow() === 0) {
       sheet.getRange(1, 1, 1, definition.headers.length).setValues([definition.headers]);
       sheet.setFrozenRows(1);
+    } else if (sheet.getLastColumn() < definition.headers.length) {
+      const missing = definition.headers.slice(sheet.getLastColumn());
+      sheet.getRange(1, sheet.getLastColumn() + 1, 1, missing.length).setValues([missing]);
     }
   });
 }

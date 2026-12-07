@@ -16,7 +16,7 @@ class SheetsStoreError(RuntimeError):
 class GoogleSheetsStore:
     # Bump this if SQLite connection setup changes so old Streamlit sessions
     # discard a cached connection created by an earlier version.
-    CONNECTION_VERSION = 4
+    CONNECTION_VERSION = 5
 
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
