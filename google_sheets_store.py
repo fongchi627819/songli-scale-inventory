@@ -6,7 +6,7 @@ import threading
 import requests
 
 
-TABLES = ("suppliers", "products", "units", "movements", "prices")
+TABLES = ("suppliers", "customers", "products", "units", "movements", "prices")
 
 
 class SheetsStoreError(RuntimeError):
@@ -16,7 +16,7 @@ class SheetsStoreError(RuntimeError):
 class GoogleSheetsStore:
     # Bump this if SQLite connection setup changes so old Streamlit sessions
     # discard a cached connection created by an earlier version.
-    CONNECTION_VERSION = 5
+    CONNECTION_VERSION = 6
 
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
@@ -60,6 +60,10 @@ class GoogleSheetsStore:
             return
 
         tables = snapshot.get("tables") or {}
+        if "customers" not in tables:
+            raise SheetsStoreError(
+                "Google Apps Script 尚未更新，請先部署新版 GoogleAppsScript.gs（新增「客戶」工作表）後再使用。"
+            )
         self.db.execute("PRAGMA foreign_keys=OFF")
         try:
             with self.db:

@@ -89,6 +89,7 @@ def init_db():
     with connect() as db:
         schema = """
         CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, contact TEXT, phone TEXT, email TEXT, address TEXT, note TEXT, tax_id TEXT);
+        CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, tax_id TEXT NOT NULL, contact TEXT, phone TEXT, email TEXT, address TEXT NOT NULL, note TEXT);
         CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model,spec));
         CREATE TABLE IF NOT EXISTS units(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), sn TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, sale_tax REAL, sale_gross REAL);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), unit_id INTEGER REFERENCES units(id), supplier_id INTEGER REFERENCES suppliers(id), party TEXT, net REAL, tax REAL, gross REAL, note TEXT);
@@ -96,6 +97,7 @@ def init_db():
         """
         db.executescript(schema)
         migrate_supplier_schema(db)
+        migrate_customer_schema(db)
         migrate_product_spec_uniqueness(db)
     if SHEETS_MODE:
         with connect() as db:
@@ -130,36 +132,18 @@ def migrate_product_spec_uniqueness(db):
 
 
 def migrate_supplier_schema(db):
-    """Allow repeated company names while keeping each company address unique."""
-    row = db.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='suppliers'"
-    ).fetchone()
-    create_sql = (row[0] or "") if row else ""
+    """Keep suppliers as one record per company and add the tax ID field."""
     columns = {item[1] for item in db.execute("PRAGMA table_info(suppliers)")}
-    if "tax_id" not in columns or "UNIQUE(name)" in create_sql.replace(" ", ""):
-        db.execute("PRAGMA foreign_keys=OFF")
-        try:
-            with db.raw:
-                db.execute(
-                    "CREATE TABLE suppliers_new("
-                    "id INTEGER PRIMARY KEY, name TEXT NOT NULL, contact TEXT, phone TEXT, "
-                    "email TEXT, address TEXT, note TEXT, tax_id TEXT)"
-                )
-                tax_id = "tax_id" if "tax_id" in columns else "NULL"
-                db.execute(
-                    "INSERT INTO suppliers_new(id,name,contact,phone,email,address,note,tax_id) "
-                    f"SELECT id,name,contact,phone,email,address,note,{tax_id} FROM suppliers"
-                )
-                db.execute("DROP TABLE suppliers")
-                db.execute("ALTER TABLE suppliers_new RENAME TO suppliers")
-        finally:
-            db.execute("PRAGMA foreign_keys=ON")
+    if "tax_id" not in columns:
+        db.execute("ALTER TABLE suppliers ADD COLUMN tax_id TEXT")
+    db.execute("DROP INDEX IF EXISTS suppliers_company_address_unique")
+
+
+def migrate_customer_schema(db):
+    """Enforce one address per customer tax ID while allowing many branches."""
     db.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS suppliers_company_address_unique "
-        "ON suppliers("
-        "CASE WHEN TRIM(COALESCE(tax_id,''))='' THEN TRIM(name) ELSE TRIM(tax_id) END, "
-        "TRIM(COALESCE(address,''))) "
-        "WHERE TRIM(COALESCE(address,''))<>''"
+        "CREATE UNIQUE INDEX IF NOT EXISTS customers_taxid_address_unique "
+        "ON customers(TRIM(tax_id), TRIM(address))"
     )
 
 
@@ -181,17 +165,20 @@ def options(df, label):
     return {label(row): int(row.id) for row in df.itertuples()}
 
 
-def supplier_label(row):
+def company_label(row):
     def value(item):
         return "" if pd.isna(item) else str(item).strip()
 
     label = value(row.name)
     tax_id = value(row.tax_id)
+    contact = value(row.contact)
     address = value(row.address)
     if tax_id:
         label += f"｜統編 {tax_id}"
     if address:
         label += f"｜{address}"
+    if contact:
+        label += f"｜聯絡人 {contact}"
     return label
 
 
@@ -227,10 +214,11 @@ if dark_mode:
     [data-testid="stDataFrame"] { background: #111827; }
     </style>
     """, unsafe_allow_html=True)
-page = st.sidebar.radio("功能選單", ["總覽與庫存", "商品管理", "廠商資料", "進貨登錄", "出貨登錄", "價格歷史", "資料備份"])
+page = st.sidebar.radio("功能選單", ["總覽與庫存", "商品管理", "廠商資料", "客戶資料", "進貨登錄", "出貨登錄", "價格歷史", "資料備份"])
 
 products = read("SELECT * FROM products ORDER BY name,model")
 suppliers = read("SELECT * FROM suppliers ORDER BY name")
+customers = read("SELECT * FROM customers ORDER BY name,tax_id,address")
 
 if page == "總覽與庫存":
     stock = read("SELECT p.id,p.name,p.brand,p.model,p.spec,COUNT(u.id) stock FROM products p JOIN units u ON u.product_id=p.id AND u.status='庫存中' GROUP BY p.id,p.name,p.brand,p.model,p.spec ORDER BY p.name,p.model")
@@ -266,7 +254,7 @@ elif page == "商品管理":
         model=st.text_input("型號",key="new_stock_model")
         spec=st.text_input("規格（秤量／感量）",placeholder="例如：30 kg / 1 g",key="new_stock_spec")
         sn=st.text_input("S/N 序號 *",key="new_stock_sn")
-        supplier_names=["未指定"]+[supplier_label(row) for row in suppliers.itertuples()]
+        supplier_names=["未指定"]+[company_label(row) for row in suppliers.itertuples()]
         supplier_name=st.selectbox("進貨廠商（選填）",supplier_names)
         purchase_date=st.date_input("進貨日期",date.today(),key="stock_purchase_date")
         price=st.number_input("進貨價格",min_value=0.0,step=100.0,key="stock_purchase_price")
@@ -279,7 +267,7 @@ elif page == "商品管理":
                 st.error("請填寫品名／分類與 S/N 序號")
             else:
                 try:
-                    supplier_ids=options(suppliers,supplier_label)
+                    supplier_ids=options(suppliers,company_label)
                     supplier_id=None if supplier_name=="未指定" else supplier_ids[supplier_name]
                     with connect() as db:
                         found=db.execute("SELECT id FROM products WHERE COALESCE(brand,'')=? AND COALESCE(model,'')=? AND COALESCE(spec,'')=?",(brand.strip(),model.strip(),spec.strip())).fetchone()
@@ -305,26 +293,58 @@ elif page == "商品管理":
     st.dataframe(show.rename(columns={"name":"品名／分類","brand":"廠牌","model":"型號","spec":"秤量／感量","sn":"S/N","status":"狀態"}),use_container_width=True,hide_index=True)
 
 elif page == "廠商資料":
-    st.subheader("新增公司／分點資料")
+    st.subheader("新增進貨廠商")
     with st.form("supplier"):
-        name=st.text_input("公司名稱 *"); tax_id=st.text_input("統一編號"); contact=st.text_input("聯絡人"); phone=st.text_input("電話"); email=st.text_input("Email"); address=st.text_input("分點／公司地址 *"); note=st.text_area("備註")
-        if st.form_submit_button("新增公司／分點"):
-            if not name.strip() or not address.strip(): st.error("請填寫公司名稱與地址")
+        name=st.text_input("廠商名稱 *"); tax_id=st.text_input("統一編號"); contact=st.text_input("聯絡人"); phone=st.text_input("電話"); email=st.text_input("Email"); address=st.text_input("廠商地址"); note=st.text_area("備註")
+        if st.form_submit_button("新增廠商"):
+            if not name.strip(): st.error("請填寫廠商名稱")
             else:
-                try:
-                    with connect() as db: db.execute("INSERT INTO suppliers(name,contact,phone,email,address,note,tax_id) VALUES(?,?,?,?,?,?,?)",(name.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip(),tax_id.strip()))
-                    st.success("公司／分點資料已新增"); st.rerun()
-                except DB_INTEGRITY_ERRORS: st.error("這家公司／統編已登錄相同地址")
+                with connect() as db:
+                    exists=db.execute("SELECT 1 FROM suppliers WHERE name=?",(name.strip(),)).fetchone()
+                    if exists:
+                        st.error("這個廠商名稱已存在")
+                    else:
+                        db.execute("INSERT INTO suppliers(name,contact,phone,email,address,note,tax_id) VALUES(?,?,?,?,?,?,?)",(name.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip(),tax_id.strip()))
+                        st.success("廠商資料已新增"); st.rerun()
     if len(suppliers):
-        st.dataframe(suppliers.rename(columns={"name":"公司","tax_id":"統一編號","contact":"聯絡人","phone":"電話","email":"Email","address":"分點／公司地址","note":"備註"})[["公司","統一編號","聯絡人","電話","Email","分點／公司地址","備註"]],use_container_width=True,hide_index=True)
+        st.dataframe(suppliers.rename(columns={"name":"廠商","tax_id":"統一編號","contact":"聯絡人","phone":"電話","email":"Email","address":"地址","note":"備註"})[["廠商","統一編號","聯絡人","電話","Email","地址","備註"]],use_container_width=True,hide_index=True)
     else:
         st.info("尚無廠商")
+
+elif page == "客戶資料":
+    st.subheader("新增客戶公司／分公司地址")
+    st.caption("同一客戶的分公司請使用相同公司抬頭與統一編號，每個分公司地址各新增一筆。")
+    with st.form("customer"):
+        name=st.text_input("客戶公司抬頭 *"); tax_id=st.text_input("統一編號 *"); contact=st.text_input("聯絡人"); phone=st.text_input("電話"); email=st.text_input("Email"); address=st.text_input("出貨地址 *"); note=st.text_area("備註")
+        if st.form_submit_button("新增客戶／分公司"):
+            if not name.strip() or not tax_id.strip() or not address.strip():
+                st.error("請填寫公司抬頭、統一編號與出貨地址")
+            else:
+                with connect() as db:
+                    existing=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(tax_id.strip(),)).fetchone()
+                    if existing and existing["name"].strip()!=name.strip():
+                        st.error("這個統一編號已使用其他公司抬頭，請確認資料")
+                    else:
+                        try:
+                            db.execute("INSERT INTO customers(name,tax_id,contact,phone,email,address,note) VALUES(?,?,?,?,?,?,?)",(name.strip(),tax_id.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip()))
+                            st.success("客戶分公司資料已新增"); st.rerun()
+                        except DB_INTEGRITY_ERRORS:
+                            st.error("這個客戶統一編號已登錄相同出貨地址")
+    if len(customers):
+        customer_view=customers
+        customer_query=st.text_input("搜尋客戶抬頭／統編／聯絡人／地址")
+        if customer_query:
+            customer_mask=customers.astype(str).apply(lambda column: column.str.contains(customer_query,case=False,na=False)).any(axis=1)
+            customer_view=customers[customer_mask]
+        st.dataframe(customer_view.rename(columns={"name":"公司抬頭","tax_id":"統一編號","contact":"聯絡人","phone":"電話","email":"Email","address":"出貨地址","note":"備註"})[["公司抬頭","統一編號","聯絡人","電話","Email","出貨地址","備註"]],use_container_width=True,hide_index=True)
+    else:
+        st.info("尚無客戶資料")
 
 elif page == "進貨登錄":
     st.subheader("登錄進貨（每台設備輸入一組 S/N）")
     if not len(products) or not len(suppliers): st.info("請先建立商品型號與廠商")
     else:
-        po=options(products,lambda r: f"{r.name}｜{r.brand or ''} {r.model or ''}"); so=options(suppliers,supplier_label)
+        po=options(products,lambda r: f"{r.name}｜{r.brand or ''} {r.model or ''}"); so=options(suppliers,company_label)
         with st.form("purchase"):
             pid=st.selectbox("商品",list(po),key="buy_p"); sid=st.selectbox("廠商",list(so),key="buy_s"); at=st.date_input("進貨日期",date.today()); sns=st.text_area("S/N 序號（每行一台）",placeholder="每行輸入一組 S/N",key="purchase_sns"); price=st.number_input("單台進貨價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
             net,tax,gross=money(price,mode); st.caption(f"單台未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
@@ -337,7 +357,7 @@ elif page == "進貨登錄":
                             for sn in snlist:
                                 uid=insert_id(db,"INSERT INTO units(product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,cost_gross) VALUES(?,?,'庫存中',?,?,?,?,?)",(po[pid],sn,at.isoformat(),so[sid],net,tax,gross))
                                 supplier_row=suppliers.loc[suppliers.id==so[sid]].iloc[0]
-                                db.execute("INSERT INTO movements(kind,at,product_id,unit_id,supplier_id,party,net,tax,gross,note) VALUES('進貨',?,?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],uid,so[sid],supplier_label(supplier_row),net,tax,gross,note))
+                                db.execute("INSERT INTO movements(kind,at,product_id,unit_id,supplier_id,party,net,tax,gross,note) VALUES('進貨',?,?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],uid,so[sid],company_label(supplier_row),net,tax,gross,note))
                                 db.execute("INSERT INTO prices(at,product_id,supplier_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],so[sid],uid,'進貨',net,tax,gross))
                         st.success(f"已登錄 {len(snlist)} 台"); st.rerun()
                     except DB_INTEGRITY_ERRORS: st.error("S/N 重複，請檢查序號是否已登錄")
@@ -348,9 +368,9 @@ elif page == "出貨登錄":
     if not len(available): st.info("目前沒有可出貨設備")
     else:
         choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜S/N {r.sn}")
-        customer_options={supplier_label(row): int(row.id) for row in suppliers.itertuples()}
+        customer_options={company_label(row): int(row.id) for row in customers.itertuples()}
         customer_options["其他（手動輸入）"] = None
-        buyer=st.selectbox("出貨對象（公司／地址）",list(customer_options))
+        buyer=st.selectbox("出貨客戶／分公司地址",list(customer_options))
         customer=st.text_input("客戶名稱") if customer_options[buyer] is None else buyer
         with st.form("sale"):
             chosen=st.selectbox("選擇設備",list(choices)); at=st.date_input("出貨日期",date.today()); price=st.number_input("單台售價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
@@ -383,8 +403,8 @@ elif page == "價格歷史":
 
 else:
     st.subheader("CSV 資料備份")
-    st.write("分別下載商品、廠商、單台庫存、進出貨紀錄及價格歷史。請定期備份至其他磁碟或雲端硬碟。")
-    exports={"商品.csv":"SELECT * FROM products","廠商.csv":"SELECT * FROM suppliers","單台庫存.csv":"SELECT u.*,p.name 品名,p.brand 廠牌,p.model 型號,s.name 廠商 FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id","進出貨紀錄.csv":"SELECT m.*,p.name 品名,p.model 型號,s.name 廠商 FROM movements m JOIN products p ON p.id=m.product_id LEFT JOIN suppliers s ON s.id=m.supplier_id","價格歷史.csv":"SELECT pr.*,p.name 品名,p.model 型號,s.name 廠商,u.sn S_N FROM prices pr JOIN products p ON p.id=pr.product_id LEFT JOIN suppliers s ON s.id=pr.supplier_id LEFT JOIN units u ON u.id=pr.unit_id"}
+    st.write("分別下載商品、廠商、客戶、單台庫存、進出貨紀錄及價格歷史。請定期備份至其他磁碟或雲端硬碟。")
+    exports={"商品.csv":"SELECT * FROM products","廠商.csv":"SELECT * FROM suppliers","客戶.csv":"SELECT * FROM customers","單台庫存.csv":"SELECT u.*,p.name 品名,p.brand 廠牌,p.model 型號,s.name 廠商 FROM units u JOIN products p ON p.id=u.product_id LEFT JOIN suppliers s ON s.id=u.supplier_id","進出貨紀錄.csv":"SELECT m.*,p.name 品名,p.model 型號,s.name 廠商 FROM movements m JOIN products p ON p.id=m.product_id LEFT JOIN suppliers s ON s.id=m.supplier_id","價格歷史.csv":"SELECT pr.*,p.name 品名,p.model 型號,s.name 廠商,u.sn S_N FROM prices pr JOIN products p ON p.id=pr.product_id LEFT JOIN suppliers s ON s.id=pr.supplier_id LEFT JOIN units u ON u.id=pr.unit_id"}
     for filename,sql in exports.items():
         data=read(sql).to_csv(index=False).encode("utf-8-sig")
         st.download_button(f"下載 {filename}",data,file_name=filename,mime="text/csv",key=filename)

@@ -3,6 +3,10 @@ const INVENTORY_TABLES = {
     sheet: '廠商',
     headers: ['編號', '廠商名稱', '聯絡人', '電話', 'Email', '地址', '備註', '統一編號'],
   },
+  customers: {
+    sheet: '客戶',
+    headers: ['編號', '公司抬頭', '統一編號', '聯絡人', '電話', 'Email', '分公司出貨地址', '備註'],
+  },
   products: {
     sheet: '商品型號',
     headers: ['編號', '品名／分類', '廠牌', '型號', '規格', '備註'],
