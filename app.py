@@ -91,7 +91,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, contact TEXT, phone TEXT, email TEXT, address TEXT, note TEXT, tax_id TEXT);
         CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, tax_id TEXT NOT NULL, contact TEXT, phone TEXT, email TEXT, address TEXT NOT NULL, note TEXT);
         CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, brand TEXT, model TEXT, spec TEXT, note TEXT, UNIQUE(brand,model,spec));
-        CREATE TABLE IF NOT EXISTS units(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), sn TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, sale_tax REAL, sale_gross REAL);
+        CREATE TABLE IF NOT EXISTS units(id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), sn TEXT UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, sale_tax REAL, sale_gross REAL);
         CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), unit_id INTEGER REFERENCES units(id), supplier_id INTEGER REFERENCES suppliers(id), party TEXT, net REAL, tax REAL, gross REAL, note TEXT);
         CREATE TABLE IF NOT EXISTS prices(id INTEGER PRIMARY KEY, at TEXT NOT NULL, product_id INTEGER NOT NULL REFERENCES products(id), supplier_id INTEGER REFERENCES suppliers(id), unit_id INTEGER REFERENCES units(id), kind TEXT NOT NULL, net REAL NOT NULL, tax REAL NOT NULL, gross REAL NOT NULL);
         """
@@ -99,6 +99,7 @@ def init_db():
         migrate_supplier_schema(db)
         migrate_customer_schema(db)
         migrate_product_spec_uniqueness(db)
+        migrate_unit_serials(db)
     if SHEETS_MODE:
         with connect() as db:
             db.sheet_store.refresh()
@@ -147,6 +148,36 @@ def migrate_customer_schema(db):
     )
 
 
+def migrate_unit_serials(db):
+    """Allow stock units without serial numbers and preserve existing IDs."""
+    columns = db.execute("PRAGMA table_info(units)").fetchall()
+    serial_column = next((column for column in columns if column[1] == "sn"), None)
+    if serial_column is None or not serial_column[3]:
+        return
+
+    db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with db.raw:
+            db.execute(
+                "CREATE TABLE units_new("
+                "id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), "
+                "sn TEXT UNIQUE, status TEXT NOT NULL CHECK(status IN ('庫存中','已售出')), "
+                "purchase_date TEXT, supplier_id INTEGER REFERENCES suppliers(id), cost_net REAL, "
+                "cost_tax REAL, cost_gross REAL, sale_date TEXT, customer TEXT, sale_net REAL, "
+                "sale_tax REAL, sale_gross REAL)"
+            )
+            db.execute(
+                "INSERT INTO units_new(id,product_id,sn,status,purchase_date,supplier_id,"
+                "cost_net,cost_tax,cost_gross,sale_date,customer,sale_net,sale_tax,sale_gross) "
+                "SELECT id,product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,"
+                "cost_gross,sale_date,customer,sale_net,sale_tax,sale_gross FROM units"
+            )
+            db.execute("DROP TABLE units")
+            db.execute("ALTER TABLE units_new RENAME TO units")
+    finally:
+        db.execute("PRAGMA foreign_keys=ON")
+
+
 def read(sql, args=()):
     with connect() as db:
         cursor = db.execute(sql, args)
@@ -169,10 +200,14 @@ def company_label(row):
     def value(item):
         return "" if pd.isna(item) else str(item).strip()
 
-    label = value(row.name)
-    tax_id = value(row.tax_id)
-    contact = value(row.contact)
-    address = value(row.address)
+    return company_display(value(row.name), value(row.tax_id), value(row.address), value(row.contact))
+
+
+def company_display(name, tax_id, address, contact=""):
+    label = str(name).strip()
+    tax_id = str(tax_id).strip()
+    address = str(address).strip()
+    contact = str(contact).strip()
     if tax_id:
         label += f"｜統編 {tax_id}"
     if address:
@@ -180,6 +215,10 @@ def company_label(row):
     if contact:
         label += f"｜聯絡人 {contact}"
     return label
+
+
+def serial_display(value):
+    return "無序號" if pd.isna(value) or not str(value).strip() else str(value).strip()
 
 
 def money(net, tax_mode):
@@ -253,7 +292,7 @@ elif page == "商品管理":
         brand=st.text_input("廠牌",placeholder="例如：A&D",key="new_stock_brand")
         model=st.text_input("型號",key="new_stock_model")
         spec=st.text_input("規格（秤量／感量）",placeholder="例如：30 kg / 1 g",key="new_stock_spec")
-        sn=st.text_input("S/N 序號 *",key="new_stock_sn")
+        sn=st.text_input("S/N 序號（零件可留白）",key="new_stock_sn")
         supplier_names=["未指定"]+[company_label(row) for row in suppliers.itertuples()]
         supplier_name=st.selectbox("進貨廠商（選填）",supplier_names)
         purchase_date=st.date_input("進貨日期",date.today(),key="stock_purchase_date")
@@ -263,8 +302,8 @@ elif page == "商品管理":
         cost_net,cost_tax,cost_gross=money(price,price_mode)
         st.caption(f"未稅 ${cost_net:,.2f} + 稅額 ${cost_tax:,.2f} = 含稅進貨 ${cost_gross:,.2f}")
         if st.form_submit_button("新增這台庫存"):
-            if not name.strip() or not sn.strip():
-                st.error("請填寫品名／分類與 S/N 序號")
+            if not name.strip():
+                st.error("請填寫品名／分類")
             else:
                 try:
                     supplier_ids=options(suppliers,company_label)
@@ -276,7 +315,8 @@ elif page == "商品管理":
                             db.execute("UPDATE products SET name=?,brand=?,model=?,spec=?,note=? WHERE id=?",(name.strip(),brand.strip(),model.strip(),spec.strip(),note,product_id))
                         else:
                             product_id=insert_id(db,"INSERT INTO products(name,brand,model,spec,note) VALUES(?,?,?,?,?)",(name.strip(),brand.strip(),model.strip(),spec.strip(),note))
-                        unit_id=insert_id(db,"INSERT INTO units(product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,cost_gross) VALUES(?,?,'庫存中',?,?,?,?,?)",(product_id,sn.strip(),purchase_date.isoformat(),supplier_id,cost_net,cost_tax,cost_gross))
+                        serial=sn.strip() or None
+                        unit_id=insert_id(db,"INSERT INTO units(product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,cost_gross) VALUES(?,?,'庫存中',?,?,?,?,?)",(product_id,serial,purchase_date.isoformat(),supplier_id,cost_net,cost_tax,cost_gross))
                         party=supplier_name if supplier_id is not None else "未指定"
                         db.execute("INSERT INTO movements(kind,at,product_id,unit_id,supplier_id,party,net,tax,gross,note) VALUES('進貨',?,?,?,?,?,?,?,?,?)",(purchase_date.isoformat(),product_id,unit_id,supplier_id,party,cost_net,cost_tax,cost_gross,note))
                         db.execute("INSERT INTO prices(at,product_id,supplier_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,?,'進貨',?,?,?)",(purchase_date.isoformat(),product_id,supplier_id,unit_id,cost_net,cost_tax,cost_gross))
@@ -299,13 +339,16 @@ elif page == "廠商資料":
         if st.form_submit_button("新增廠商"):
             if not name.strip(): st.error("請填寫廠商名稱")
             else:
+                created=False
                 with connect() as db:
                     exists=db.execute("SELECT 1 FROM suppliers WHERE name=?",(name.strip(),)).fetchone()
                     if exists:
                         st.error("這個廠商名稱已存在")
                     else:
                         db.execute("INSERT INTO suppliers(name,contact,phone,email,address,note,tax_id) VALUES(?,?,?,?,?,?,?)",(name.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip(),tax_id.strip()))
-                        st.success("廠商資料已新增"); st.rerun()
+                        created=True
+                if created:
+                    st.success("廠商資料已新增"); st.rerun()
     if len(suppliers):
         st.dataframe(suppliers.rename(columns={"name":"廠商","tax_id":"統一編號","contact":"聯絡人","phone":"電話","email":"Email","address":"地址","note":"備註"})[["廠商","統一編號","聯絡人","電話","Email","地址","備註"]],use_container_width=True,hide_index=True)
     else:
@@ -320,16 +363,22 @@ elif page == "客戶資料":
             if not name.strip() or not tax_id.strip() or not address.strip():
                 st.error("請填寫公司抬頭、統一編號與出貨地址")
             else:
+                created=False
+                validation_error=None
                 with connect() as db:
                     existing=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(tax_id.strip(),)).fetchone()
                     if existing and existing["name"].strip()!=name.strip():
-                        st.error("這個統一編號已使用其他公司抬頭，請確認資料")
+                        validation_error="這個統一編號已使用其他公司抬頭，請確認資料"
                     else:
                         try:
                             db.execute("INSERT INTO customers(name,tax_id,contact,phone,email,address,note) VALUES(?,?,?,?,?,?,?)",(name.strip(),tax_id.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip()))
-                            st.success("客戶分公司資料已新增"); st.rerun()
+                            created=True
                         except DB_INTEGRITY_ERRORS:
-                            st.error("這個客戶統一編號已登錄相同出貨地址")
+                            validation_error="這個客戶統一編號已登錄相同出貨地址"
+                if validation_error:
+                    st.error(validation_error)
+                elif created:
+                    st.success("客戶分公司資料已新增"); st.rerun()
     if len(customers):
         customer_view=customers
         customer_query=st.text_input("搜尋客戶抬頭／統編／聯絡人／地址")
@@ -341,49 +390,123 @@ elif page == "客戶資料":
         st.info("尚無客戶資料")
 
 elif page == "進貨登錄":
-    st.subheader("登錄進貨（每台設備輸入一組 S/N）")
+    st.subheader("登錄進貨（可輸入序號或零件數量）")
     if not len(products) or not len(suppliers): st.info("請先建立商品型號與廠商")
     else:
         po=options(products,lambda r: f"{r.name}｜{r.brand or ''} {r.model or ''}"); so=options(suppliers,company_label)
         with st.form("purchase"):
-            pid=st.selectbox("商品",list(po),key="buy_p"); sid=st.selectbox("廠商",list(so),key="buy_s"); at=st.date_input("進貨日期",date.today()); sns=st.text_area("S/N 序號（每行一台）",placeholder="每行輸入一組 S/N",key="purchase_sns"); price=st.number_input("單台進貨價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
+            pid=st.selectbox("商品",list(po),key="buy_p"); sid=st.selectbox("廠商",list(so),key="buy_s"); at=st.date_input("進貨日期",date.today()); sns=st.text_area("S/N 序號（每行一台；零件可留白）",placeholder="有序號時每行輸入一組；無序號時留白",key="purchase_sns"); no_serial_qty=st.number_input("無序號數量（S/N 留白時使用）",min_value=1,value=1,step=1); price=st.number_input("單台進貨價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
             net,tax,gross=money(price,mode); st.caption(f"單台未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
             if st.form_submit_button("確認進貨"):
                 snlist=list(dict.fromkeys(x.strip() for x in sns.splitlines() if x.strip()))
-                if not snlist: st.error("請至少輸入一台設備的 S/N")
-                else:
-                    try:
-                        with connect() as db:
-                            for sn in snlist:
-                                uid=insert_id(db,"INSERT INTO units(product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,cost_gross) VALUES(?,?,'庫存中',?,?,?,?,?)",(po[pid],sn,at.isoformat(),so[sid],net,tax,gross))
-                                supplier_row=suppliers.loc[suppliers.id==so[sid]].iloc[0]
-                                db.execute("INSERT INTO movements(kind,at,product_id,unit_id,supplier_id,party,net,tax,gross,note) VALUES('進貨',?,?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],uid,so[sid],company_label(supplier_row),net,tax,gross,note))
-                                db.execute("INSERT INTO prices(at,product_id,supplier_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],so[sid],uid,'進貨',net,tax,gross))
-                        st.success(f"已登錄 {len(snlist)} 台"); st.rerun()
-                    except DB_INTEGRITY_ERRORS: st.error("S/N 重複，請檢查序號是否已登錄")
+                purchase_serials=snlist if snlist else [None]*int(no_serial_qty)
+                try:
+                    supplier_row=suppliers.loc[suppliers.id==so[sid]].iloc[0]
+                    party=company_label(supplier_row)
+                    with connect() as db:
+                        for serial in purchase_serials:
+                            uid=insert_id(db,"INSERT INTO units(product_id,sn,status,purchase_date,supplier_id,cost_net,cost_tax,cost_gross) VALUES(?,?,'庫存中',?,?,?,?,?)",(po[pid],serial,at.isoformat(),so[sid],net,tax,gross))
+                            db.execute("INSERT INTO movements(kind,at,product_id,unit_id,supplier_id,party,net,tax,gross,note) VALUES('進貨',?,?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],uid,so[sid],party,net,tax,gross,note))
+                            db.execute("INSERT INTO prices(at,product_id,supplier_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,?,?,?,?,?)",(at.isoformat(),po[pid],so[sid],uid,'進貨',net,tax,gross))
+                    st.success(f"已登錄 {len(purchase_serials)} 件"); st.rerun()
+                except DB_INTEGRITY_ERRORS: st.error("S/N 重複，請檢查序號是否已登錄")
 
 elif page == "出貨登錄":
     available=read("SELECT u.id,u.product_id,u.sn,p.name,p.brand,p.model,u.cost_gross FROM units u JOIN products p ON p.id=u.product_id WHERE u.status='庫存中' ORDER BY p.name,u.sn")
     st.subheader("登錄出貨")
-    if not len(available): st.info("目前沒有可出貨設備")
+    if not len(available):
+        st.info("目前沒有可出貨設備")
     else:
-        choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜S/N {r.sn}")
+        choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜S/N {serial_display(r.sn)}｜庫存#{r.id}")
+        selected_devices=st.multiselect("選擇設備（可多選，一次出貨）",list(choices))
         customer_options={company_label(row): int(row.id) for row in customers.itertuples()}
-        customer_options["其他（手動輸入）"] = None
+        customer_options["新增客戶／分公司資料"] = None
+        customer_options["只記錄客戶名稱（不新增客戶資料）"] = -1
         buyer=st.selectbox("出貨客戶／分公司地址",list(customer_options))
-        customer=st.text_input("客戶名稱") if customer_options[buyer] is None else buyer
+        buyer_type=customer_options[buyer]
+        if buyer_type is None:
+            new_customer_name=st.text_input("客戶公司抬頭 *",key="sale_new_customer_name")
+            new_customer_tax_id=st.text_input("統一編號 *",key="sale_new_customer_tax_id")
+            new_customer_contact=st.text_input("聯絡人",key="sale_new_customer_contact")
+            new_customer_phone=st.text_input("電話",key="sale_new_customer_phone")
+            new_customer_email=st.text_input("Email",key="sale_new_customer_email")
+            new_customer_address=st.text_input("分公司出貨地址 *",key="sale_new_customer_address")
+        elif buyer_type == -1:
+            manual_customer=st.text_input("客戶名稱")
+
         with st.form("sale"):
-            chosen=st.selectbox("選擇設備",list(choices)); at=st.date_input("出貨日期",date.today()); price=st.number_input("單台售價",min_value=0.0,step=100.0); mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True); note=st.text_input("備註")
-            net,tax,gross=money(price,mode); st.caption(f"單台未稅 ${net:,.2f} + 稅額 ${tax:,.2f} = 含稅 ${gross:,.2f}")
+            at=st.date_input("出貨日期",date.today())
+            mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True)
+            if selected_devices:
+                st.caption("每台設備可分別輸入售價；同一次送出的設備共用客戶、日期與備註。")
+            sale_prices={}
+            for label in selected_devices:
+                unit_id=choices[label]
+                price=st.number_input(f"售價｜{label}",min_value=0.0,step=100.0,key=f"sale_price_{unit_id}")
+                sale_prices[unit_id]=money(price,mode)
+            note=st.text_input("備註")
             if st.form_submit_button("確認出貨"):
-                if not customer.strip(): st.error("請填寫客戶名稱")
+                if not selected_devices:
+                    st.error("請至少選擇一台設備")
+                elif buyer_type == -1 and not manual_customer.strip():
+                    st.error("請填寫客戶名稱")
+                elif buyer_type is None and (not new_customer_name.strip() or not new_customer_tax_id.strip() or not new_customer_address.strip()):
+                    st.error("請填寫客戶公司抬頭、統一編號與分公司出貨地址")
                 else:
-                    uid=choices[chosen]; row=available[available.id==uid].iloc[0]
+                    customer=buyer if isinstance(buyer_type,int) else manual_customer.strip() if buyer_type == -1 else ""
+                    validation_error=None
+                    try:
+                        with connect() as db:
+                            if buyer_type is None:
+                                existing_name=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(new_customer_tax_id.strip(),)).fetchone()
+                                if existing_name and existing_name["name"].strip()!=new_customer_name.strip():
+                                    validation_error="這個統一編號已使用其他公司抬頭，請確認資料。"
+                                else:
+                                    existing_branch=db.execute("SELECT id FROM customers WHERE TRIM(tax_id)=? AND TRIM(address)=? LIMIT 1",(new_customer_tax_id.strip(),new_customer_address.strip())).fetchone()
+                                    if existing_branch:
+                                        validation_error="這個分公司地址已存在，請改選現有客戶資料。"
+                                    else:
+                                        db.execute("INSERT INTO customers(name,tax_id,contact,phone,email,address,note) VALUES(?,?,?,?,?,?,?)",(new_customer_name.strip(),new_customer_tax_id.strip(),new_customer_contact.strip(),new_customer_phone.strip(),new_customer_email.strip(),new_customer_address.strip(),note.strip()))
+                                        customer=company_display(new_customer_name,new_customer_tax_id,new_customer_address,new_customer_contact)
+
+                            if validation_error is None:
+                                for label in selected_devices:
+                                    unit_id=choices[label]
+                                    row=available[available.id==unit_id].iloc[0]
+                                    net,tax,gross=sale_prices[unit_id]
+                                    updated=db.execute("UPDATE units SET status='已售出',sale_date=?,customer=?,sale_net=?,sale_tax=?,sale_gross=? WHERE id=? AND status='庫存中'",(at.isoformat(),customer,net,tax,gross,unit_id)).rowcount
+                                    if not updated:
+                                        raise sqlite3.IntegrityError("設備已不在庫存中")
+                                    db.execute("INSERT INTO movements(kind,at,product_id,unit_id,party,net,tax,gross,note) VALUES('出貨',?,?,?,?,?,?,?,?)",(at.isoformat(),int(row['product_id']),unit_id,customer,net,tax,gross,note))
+                                    db.execute("INSERT INTO prices(at,product_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,'出貨',?,?,?)",(at.isoformat(),int(row['product_id']),unit_id,net,tax,gross))
+                        if validation_error:
+                            st.error(validation_error)
+                        else:
+                            st.success(f"已一次登錄 {len(selected_devices)} 台出貨"); st.rerun()
+                    except DB_INTEGRITY_ERRORS:
+                        st.error("出貨資料未完成，請重新整理庫存後再試一次")
+
+    sold=read("SELECT u.id,u.sn,u.customer,u.sale_date,p.name,p.brand,p.model,p.spec FROM units u JOIN products p ON p.id=u.product_id WHERE u.status='已售出' ORDER BY u.sale_date DESC,u.id DESC")
+    if len(sold):
+        st.subheader("已出貨設備")
+        sold_display=sold.rename(columns={"sn":"S/N","customer":"客戶／分公司","sale_date":"出貨日期","name":"品名","brand":"廠牌","model":"型號","spec":"規格"})
+        st.dataframe(sold_display[["出貨日期","客戶／分公司","品名","廠牌","型號","規格","S/N"]],use_container_width=True,hide_index=True)
+        st.subheader("取消錯誤出貨並恢復庫存")
+        sold_choices=options(sold,lambda r:f"{r.sale_date or ''}｜{r.customer or '未記錄客戶'}｜{r.name} {r.brand or ''} {r.model or ''}｜S/N {serial_display(r.sn)}｜庫存#{r.id}")
+        st.caption("取消會移除所選設備的出貨與售價紀錄，並將設備恢復為庫存中；之後可重新登錄正確客戶或售價。")
+        with st.form("cancel_sale"):
+            cancel_labels=st.multiselect("選取要取消的出貨設備",list(sold_choices))
+            if st.form_submit_button("取消選取的出貨"):
+                cancel_ids=[sold_choices[label] for label in cancel_labels]
+                if not cancel_ids:
+                    st.error("請先選取要取消的出貨設備")
+                else:
                     with connect() as db:
-                        db.execute("UPDATE units SET status='已售出',sale_date=?,customer=?,sale_net=?,sale_tax=?,sale_gross=? WHERE id=? AND status='庫存中'",(at.isoformat(),customer,net,tax,gross,uid))
-                        db.execute("INSERT INTO movements(kind,at,product_id,unit_id,party,net,tax,gross,note) VALUES('出貨',?,?,?,?,?,?,?,?)",(at.isoformat(),int(row['product_id']),uid,customer,net,tax,gross,note))
-                        db.execute("INSERT INTO prices(at,product_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,'出貨',?,?,?)",(at.isoformat(),int(row['product_id']),uid,net,tax,gross))
-                    st.success("已登錄出貨"); st.rerun()
+                        for unit_id in cancel_ids:
+                            db.execute("DELETE FROM movements WHERE kind='出貨' AND unit_id=?",(unit_id,))
+                            db.execute("DELETE FROM prices WHERE kind='出貨' AND unit_id=?",(unit_id,))
+                            db.execute("UPDATE units SET status='庫存中',sale_date=NULL,customer=NULL,sale_net=NULL,sale_tax=NULL,sale_gross=NULL WHERE id=? AND status='已售出'",(unit_id,))
+                    st.success(f"已取消 {len(cancel_ids)} 台出貨並恢復庫存"); st.rerun()
 
 elif page == "價格歷史":
     history=read("SELECT pr.at,p.name,p.brand,p.model,pr.kind,s.name supplier,u.sn,pr.net,pr.tax,pr.gross FROM prices pr JOIN products p ON p.id=pr.product_id LEFT JOIN suppliers s ON s.id=pr.supplier_id LEFT JOIN units u ON u.id=pr.unit_id ORDER BY pr.id DESC")
