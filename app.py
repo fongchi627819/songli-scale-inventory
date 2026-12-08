@@ -141,11 +141,16 @@ def migrate_supplier_schema(db):
 
 
 def migrate_customer_schema(db):
-    """Enforce one address per customer tax ID while allowing many branches."""
+    """Enforce unique addresses by tax ID, or by name when no tax ID is given."""
     db.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS customers_taxid_address_unique "
-        "ON customers(TRIM(tax_id), TRIM(address))"
+        "CREATE UNIQUE INDEX IF NOT EXISTS customers_taxid_address_partial_unique "
+        "ON customers(TRIM(tax_id), TRIM(address)) WHERE TRIM(tax_id) <> ''"
     )
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS customers_name_address_no_taxid_unique "
+        "ON customers(TRIM(name), TRIM(address)) WHERE TRIM(tax_id) = ''"
+    )
+    db.execute("DROP INDEX IF EXISTS customers_taxid_address_unique")
 
 
 def migrate_unit_serials(db):
@@ -356,25 +361,32 @@ elif page == "廠商資料":
 
 elif page == "客戶資料":
     st.subheader("新增客戶公司／分公司地址")
-    st.caption("同一客戶的分公司請使用相同公司抬頭與統一編號，每個分公司地址各新增一筆。")
+    st.caption("同一公司可建立多個分公司地址；統一編號可留白，沒有統編的客戶以公司抬頭與地址辨識。")
     with st.form("customer"):
-        name=st.text_input("客戶公司抬頭 *"); tax_id=st.text_input("統一編號 *"); contact=st.text_input("聯絡人"); phone=st.text_input("電話"); email=st.text_input("Email"); address=st.text_input("出貨地址 *"); note=st.text_area("備註")
+        name=st.text_input("客戶公司抬頭 *"); tax_id=st.text_input("統一編號（選填）"); contact=st.text_input("聯絡人"); phone=st.text_input("電話"); email=st.text_input("Email"); address=st.text_input("出貨地址 *"); note=st.text_area("備註")
         if st.form_submit_button("新增客戶／分公司"):
-            if not name.strip() or not tax_id.strip() or not address.strip():
-                st.error("請填寫公司抬頭、統一編號與出貨地址")
+            if not name.strip() or not address.strip():
+                st.error("請填寫公司抬頭與出貨地址")
             else:
                 created=False
                 validation_error=None
                 with connect() as db:
-                    existing=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(tax_id.strip(),)).fetchone()
+                    existing=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(tax_id.strip(),)).fetchone() if tax_id.strip() else None
                     if existing and existing["name"].strip()!=name.strip():
                         validation_error="這個統一編號已使用其他公司抬頭，請確認資料"
                     else:
                         try:
-                            db.execute("INSERT INTO customers(name,tax_id,contact,phone,email,address,note) VALUES(?,?,?,?,?,?,?)",(name.strip(),tax_id.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip()))
-                            created=True
+                            if tax_id.strip():
+                                duplicate=db.execute("SELECT 1 FROM customers WHERE TRIM(tax_id)=? AND TRIM(address)=? LIMIT 1",(tax_id.strip(),address.strip())).fetchone()
+                            else:
+                                duplicate=db.execute("SELECT 1 FROM customers WHERE TRIM(tax_id)='' AND TRIM(name)=? AND TRIM(address)=? LIMIT 1",(name.strip(),address.strip())).fetchone()
+                            if duplicate:
+                                validation_error="這個客戶已登錄相同出貨地址"
+                            else:
+                                db.execute("INSERT INTO customers(name,tax_id,contact,phone,email,address,note) VALUES(?,?,?,?,?,?,?)",(name.strip(),tax_id.strip(),contact.strip(),phone.strip(),email.strip(),address.strip(),note.strip()))
+                                created=True
                         except DB_INTEGRITY_ERRORS:
-                            validation_error="這個客戶統一編號已登錄相同出貨地址"
+                            validation_error="這個客戶已登錄相同出貨地址"
                 if validation_error:
                     st.error(validation_error)
                 elif created:
@@ -426,7 +438,7 @@ elif page == "出貨登錄":
         buyer_type=customer_options[buyer]
         if buyer_type is None:
             new_customer_name=st.text_input("客戶公司抬頭 *",key="sale_new_customer_name")
-            new_customer_tax_id=st.text_input("統一編號 *",key="sale_new_customer_tax_id")
+            new_customer_tax_id=st.text_input("統一編號（選填）",key="sale_new_customer_tax_id")
             new_customer_contact=st.text_input("聯絡人",key="sale_new_customer_contact")
             new_customer_phone=st.text_input("電話",key="sale_new_customer_phone")
             new_customer_email=st.text_input("Email",key="sale_new_customer_email")
@@ -452,19 +464,22 @@ elif page == "出貨登錄":
                     st.error("請至少選擇一台設備")
                 elif buyer_type == -1 and not manual_customer.strip():
                     st.error("請填寫客戶名稱")
-                elif buyer_type is None and (not new_customer_name.strip() or not new_customer_tax_id.strip() or not new_customer_address.strip()):
-                    st.error("請填寫客戶公司抬頭、統一編號與分公司出貨地址")
+                elif buyer_type is None and (not new_customer_name.strip() or not new_customer_address.strip()):
+                    st.error("請填寫客戶公司抬頭與分公司出貨地址")
                 else:
                     customer=buyer if isinstance(buyer_type,int) else manual_customer.strip() if buyer_type == -1 else ""
                     validation_error=None
                     try:
                         with connect() as db:
                             if buyer_type is None:
-                                existing_name=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(new_customer_tax_id.strip(),)).fetchone()
+                                existing_name=db.execute("SELECT name FROM customers WHERE TRIM(tax_id)=? LIMIT 1",(new_customer_tax_id.strip(),)).fetchone() if new_customer_tax_id.strip() else None
                                 if existing_name and existing_name["name"].strip()!=new_customer_name.strip():
                                     validation_error="這個統一編號已使用其他公司抬頭，請確認資料。"
                                 else:
-                                    existing_branch=db.execute("SELECT id FROM customers WHERE TRIM(tax_id)=? AND TRIM(address)=? LIMIT 1",(new_customer_tax_id.strip(),new_customer_address.strip())).fetchone()
+                                    if new_customer_tax_id.strip():
+                                        existing_branch=db.execute("SELECT id FROM customers WHERE TRIM(tax_id)=? AND TRIM(address)=? LIMIT 1",(new_customer_tax_id.strip(),new_customer_address.strip())).fetchone()
+                                    else:
+                                        existing_branch=db.execute("SELECT id FROM customers WHERE TRIM(tax_id)='' AND TRIM(name)=? AND TRIM(address)=? LIMIT 1",(new_customer_name.strip(),new_customer_address.strip())).fetchone()
                                     if existing_branch:
                                         validation_error="這個分公司地址已存在，請改選現有客戶資料。"
                                     else:

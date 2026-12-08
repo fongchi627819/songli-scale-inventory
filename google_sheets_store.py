@@ -16,7 +16,7 @@ class SheetsStoreError(RuntimeError):
 class GoogleSheetsStore:
     # Bump this if SQLite connection setup changes so old Streamlit sessions
     # discard a cached connection created by an earlier version.
-    CONNECTION_VERSION = 7
+    CONNECTION_VERSION = 8
 
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
@@ -80,7 +80,11 @@ class GoogleSheetsStore:
                     for row in rows:
                         row = list(row[: len(columns)])
                         row.extend([None] * (len(columns) - len(row)))
-                        values.append(tuple(None if value == "" else value for value in row))
+                        values.append(tuple(
+                            "" if table == "customers" and columns[index] == "tax_id" and value in (None, "")
+                            else None if value == "" else value
+                            for index, value in enumerate(row)
+                        ))
                     self.db.executemany(sql, values)
         finally:
             self.db.execute("PRAGMA foreign_keys=ON")
