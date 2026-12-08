@@ -16,11 +16,12 @@ class SheetsStoreError(RuntimeError):
 class GoogleSheetsStore:
     # Bump this if SQLite connection setup changes so old Streamlit sessions
     # discard a cached connection created by an earlier version.
-    CONNECTION_VERSION = 8
+    CONNECTION_VERSION = 9
 
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint
         self.token = token
+        self.session = requests.Session()
         self.connection_version = self.CONNECTION_VERSION
         self.lock = threading.RLock()
         self.db = sqlite3.connect(":memory:", timeout=30, check_same_thread=False)
@@ -30,7 +31,7 @@ class GoogleSheetsStore:
 
     def _request(self, action: str, **payload):
         try:
-            response = requests.post(
+            response = self.session.post(
                 self.endpoint,
                 json={"action": action, "token": self.token, **payload},
                 timeout=60,
@@ -54,10 +55,17 @@ class GoogleSheetsStore:
         return result
 
     def refresh(self, force=False):
+        if not force and self.revision is not None:
+            try:
+                revision = int(self._request("revision").get("revision", 0))
+            except SheetsStoreError as error:
+                if "不支援的操作" not in str(error):
+                    raise
+            else:
+                if self.revision == revision:
+                    return
         snapshot = self._request("get")
         revision = int(snapshot.get("revision", 0))
-        if not force and self.revision == revision:
-            return
 
         tables = snapshot.get("tables") or {}
         if "customers" not in tables:
@@ -90,9 +98,12 @@ class GoogleSheetsStore:
             self.db.execute("PRAGMA foreign_keys=ON")
         self.revision = revision
 
-    def save(self):
+    def save(self, changed_tables=None):
+        selected_tables = set(changed_tables or TABLES)
         tables = {}
         for table in TABLES:
+            if table not in selected_tables:
+                continue
             tables[table] = [
                 list(row)
                 for row in self.db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()

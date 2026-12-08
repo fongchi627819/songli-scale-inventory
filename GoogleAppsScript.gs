@@ -107,6 +107,10 @@ function doPost(event) {
       return jsonOutput({ ok: false, message: '試算表正在更新，請稍後再試。' });
     }
     try {
+      if (request.action === 'revision') {
+        const revision = Number(PropertiesService.getScriptProperties().getProperty('INVENTORY_REVISION') || '0');
+        return jsonOutput({ ok: true, revision: revision });
+      }
       ensureSheetsExist();
       if (request.action === 'get') return jsonOutput(readSnapshot());
       if (request.action === 'save') return jsonOutput(saveSnapshot(request));
@@ -163,12 +167,14 @@ function saveSnapshot(request) {
   }
 
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  Object.keys(INVENTORY_TABLES).forEach((key) => {
+  const requestedTables = request.tables || {};
+  Object.keys(requestedTables).forEach((key) => {
     const definition = INVENTORY_TABLES[key];
+    if (!definition) throw new Error('不支援的資料表：' + key);
     const sheet = spreadsheet.getSheetByName(definition.sheet);
     const oldRows = Math.max(0, sheet.getLastRow() - 1);
     if (oldRows > 0) sheet.getRange(2, 1, oldRows, definition.headers.length).clearContent();
-    const rows = (request.tables && request.tables[key]) || [];
+    const rows = requestedTables[key] || [];
     if (rows.length) {
       const values = rows.map((row) => {
         const result = row.slice(0, definition.headers.length);

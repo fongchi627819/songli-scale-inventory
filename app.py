@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from google_sheets_store import GoogleSheetsStore, SheetsStoreError
+from google_sheets_store import GoogleSheetsStore, SheetsStoreError, TABLES as SHEET_TABLES
 
 BASE = Path(__file__).parent
 DB = BASE / "inventory.db"
@@ -31,6 +31,7 @@ class Database:
         self.sheet_store = sheet_store
         self.lock = getattr(sheet_store, "lock", None)
         self.dirty = False
+        self.dirty_tables = set()
 
     def __enter__(self):
         if self.lock is not None:
@@ -47,7 +48,7 @@ class Database:
             if self.sheet_store is not None:
                 if exc_type is None and self.dirty:
                     try:
-                        self.sheet_store.save()
+                        self.sheet_store.save(self.dirty_tables)
                     except SheetsStoreError as error:
                         try:
                             self.sheet_store.refresh(force=True)
@@ -64,6 +65,19 @@ class Database:
     def execute(self, sql, params=()):
         if self.sheet_store is not None and sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")):
             self.dirty = True
+            words = sql.strip().split()
+            operation = words[0].upper()
+            if operation == "UPDATE" and len(words) > 1:
+                table = words[1]
+            elif operation in ("INSERT", "REPLACE") and len(words) > 2 and words[1].upper() == "INTO":
+                table = words[2]
+            elif operation == "DELETE" and len(words) > 2 and words[1].upper() == "FROM":
+                table = words[2]
+            else:
+                table = ""
+            table = table.strip('`"[]').split("(", 1)[0].lower()
+            if table in SHEET_TABLES:
+                self.dirty_tables.add(table)
         return self.raw.execute(sql, params)
 
     def executescript(self, script):
