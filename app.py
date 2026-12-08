@@ -506,7 +506,7 @@ elif page == "出貨登錄":
                     with connect() as db:
                         for unit_id in cancel_ids:
                             db.execute("DELETE FROM movements WHERE kind='出貨' AND unit_id=?",(unit_id,))
-                            db.execute("DELETE FROM prices WHERE kind='出貨' AND unit_id=?",(unit_id,))
+                            db.execute("DELETE FROM prices WHERE kind LIKE '出貨%' AND unit_id=?",(unit_id,))
                             db.execute("UPDATE units SET status='庫存中',sale_date=NULL,customer=NULL,sale_net=NULL,sale_tax=NULL,sale_gross=NULL WHERE id=? AND status='已售出'",(unit_id,))
                     st.success(f"已取消 {len(cancel_ids)} 台出貨並恢復庫存"); st.rerun()
 
