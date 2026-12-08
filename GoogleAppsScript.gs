@@ -50,7 +50,42 @@ function setupInventorySheets() {
   } else {
     Logger.log('API Token 已存在；如需重新查看，請執行 showInventoryToken。');
   }
+  installInventoryEditTrigger();
   Logger.log('庫存試算表分頁已準備完成。');
+}
+
+// Installable trigger can use the script services needed to update the revision.
+function installInventoryEditTrigger() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  if (!spreadsheet) throw new Error('無法找到綁定的庫存試算表。');
+  ScriptApp.getProjectTriggers().forEach((trigger) => {
+    if (trigger.getHandlerFunction() === 'handleInventoryEdit') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+  ScriptApp.newTrigger('handleInventoryEdit').forSpreadsheet(spreadsheet).onEdit().create();
+}
+
+// Streamlit caches the Google Sheets snapshot by revision. Manual edits do not
+// pass through saveSnapshot(), so advance the revision when table data changes.
+// Script writes do not fire edit triggers, so website saves only increment once.
+function handleInventoryEdit(event) {
+  if (!event || !event.range) return;
+  const sheet = event.range.getSheet();
+  const isInventorySheet = Object.keys(INVENTORY_TABLES).some((key) =>
+    INVENTORY_TABLES[key].sheet === sheet.getName()
+  );
+  if (!isInventorySheet || event.range.getLastRow() < 2) return;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const properties = PropertiesService.getScriptProperties();
+    const revision = Number(properties.getProperty('INVENTORY_REVISION') || '0');
+    properties.setProperty('INVENTORY_REVISION', String(revision + 1));
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function showInventoryToken() {
