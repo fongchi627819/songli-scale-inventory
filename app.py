@@ -436,7 +436,7 @@ elif page == "出貨登錄":
 
         with st.form("sale"):
             at=st.date_input("出貨日期",date.today())
-            mode=st.radio("輸入價格為",["未稅","含稅"],horizontal=True)
+            mode=st.radio("出貨價格／發票方式",["未稅","含稅","不開發票"],horizontal=True)
             if selected_devices:
                 st.caption("每台設備可分別輸入售價；同一次送出的設備共用客戶、日期與備註。")
             sale_prices={}
@@ -478,7 +478,7 @@ elif page == "出貨登錄":
                                     if not updated:
                                         raise sqlite3.IntegrityError("設備已不在庫存中")
                                     db.execute("INSERT INTO movements(kind,at,product_id,unit_id,party,net,tax,gross,note) VALUES('出貨',?,?,?,?,?,?,?,?)",(at.isoformat(),int(row['product_id']),unit_id,customer,net,tax,gross,note))
-                                    db.execute("INSERT INTO prices(at,product_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,'出貨',?,?,?)",(at.isoformat(),int(row['product_id']),unit_id,net,tax,gross))
+                                    db.execute("INSERT INTO prices(at,product_id,unit_id,kind,net,tax,gross) VALUES(?,?,?,?,?,?,?)",(at.isoformat(),int(row['product_id']),unit_id,f"出貨（{mode}）",net,tax,gross))
                         if validation_error:
                             st.error(validation_error)
                         else:
@@ -504,14 +504,14 @@ elif page == "出貨登錄":
                     with connect() as db:
                         for unit_id in cancel_ids:
                             db.execute("DELETE FROM movements WHERE kind='出貨' AND unit_id=?",(unit_id,))
-                            db.execute("DELETE FROM prices WHERE kind='出貨' AND unit_id=?",(unit_id,))
+                            db.execute("DELETE FROM prices WHERE kind LIKE '出貨%' AND unit_id=?",(unit_id,))
                             db.execute("UPDATE units SET status='庫存中',sale_date=NULL,customer=NULL,sale_net=NULL,sale_tax=NULL,sale_gross=NULL WHERE id=? AND status='已售出'",(unit_id,))
                     st.success(f"已取消 {len(cancel_ids)} 台出貨並恢復庫存"); st.rerun()
 
 elif page == "價格歷史":
     history=read("SELECT pr.at,p.name,p.brand,p.model,pr.kind,s.name supplier,u.sn,pr.net,pr.tax,pr.gross FROM prices pr JOIN products p ON p.id=pr.product_id LEFT JOIN suppliers s ON s.id=pr.supplier_id LEFT JOIN units u ON u.id=pr.unit_id ORDER BY pr.id DESC")
     if not advanced:
-        history=history[history.kind=="出貨"] if len(history) else history
+        history=history[history.kind.astype(str).str.startswith("出貨")] if len(history) else history
     if len(history):
         st.dataframe(history.rename(columns={"at":"日期","name":"品名","brand":"廠牌","model":"型號","kind":"類型","supplier":"廠商","sn":"S/N","net":"未稅金額","tax":"稅額","gross":"含稅金額"}),use_container_width=True,hide_index=True)
         if advanced:
