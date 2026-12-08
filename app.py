@@ -424,12 +424,12 @@ elif page == "進貨登錄":
                 except DB_INTEGRITY_ERRORS: st.error("S/N 重複，請檢查序號是否已登錄")
 
 elif page == "出貨登錄":
-    available=read("SELECT u.id,u.product_id,u.sn,p.name,p.brand,p.model,u.cost_gross FROM units u JOIN products p ON p.id=u.product_id WHERE u.status='庫存中' ORDER BY p.name,u.sn")
+    available=read("SELECT u.id,u.product_id,u.sn,p.name,p.brand,p.model,p.spec,u.cost_gross FROM units u JOIN products p ON p.id=u.product_id WHERE u.status='庫存中' ORDER BY p.name,u.model,p.spec,u.sn")
     st.subheader("登錄出貨")
     if not len(available):
         st.info("目前沒有可出貨設備")
     else:
-        choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜S/N {serial_display(r.sn)}｜庫存#{r.id}")
+        choices=options(available,lambda r:f"{r.name}｜{r.brand or ''} {r.model or ''}｜規格 {r.spec or '未填'}｜S/N {serial_display(r.sn)}｜庫存#{r.id}")
         selected_devices=st.multiselect("選擇設備（可多選，一次出貨）",list(choices))
         customer_options={company_label(row): int(row.id) for row in customers.itertuples()}
         customer_options["新增客戶／分公司資料"] = None
